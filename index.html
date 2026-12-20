@@ -475,7 +475,7 @@ document.querySelectorAll('.sheet').forEach(s => {
   s.addEventListener('click', e => { if (e.target === s || e.target.hasAttribute('data-close')) s.classList.remove('open'); });
 });
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') refresh();
+  if (document.visibilityState === 'visible') { refresh(); bulkSync(false); }
 });
 
 /* ============================================================
@@ -489,7 +489,7 @@ function openEvent(e) {
   $('gTitle').textContent = e.title + '（閲覧のみ）';
   const b = $('gBody');
   b.textContent = '';
-  const lines = [e.timeText, e.calendarName, e.location, e.descText].filter(Boolean);
+  const lines = [e.timeText, e.calendarName, e.location, (e.description || '').replace(/<[^>]+>/g, ' ').slice(0, 500)].filter(Boolean);
   lines.forEach(l => { const p = document.createElement('p'); p.textContent = l; p.style.margin = '4px 0'; b.appendChild(p); });
   const link = $('gLink');
   if (e.link && /^https:\/\//.test(e.link)) { link.href = e.link; link.style.display = 'block'; } else link.style.display = 'none';
@@ -803,6 +803,7 @@ function flushQueue() {
       const op = q[0];
       try {
         await api(op.action, { ...op.payload, opId: op.qid });
+        lastWriteAt = Date.now();
       } catch (err) {
         // 通信エラーやGoogle側の一時的な不調 → 消さずに、あとで再送
         if (!err.permanent) { console.warn(err); stopped = true; break; }
@@ -841,7 +842,7 @@ function cacheWeek(ws, map) {
     localStorage.setItem(key, JSON.stringify(plain));
     const keys = JSON.parse(localStorage.getItem('g.cacheKeys') || '[]').filter(k => k !== key);
     keys.push(key);
-    while (keys.length > 20) localStorage.removeItem(keys.shift());
+    while (keys.length > 130) localStorage.removeItem(keys.shift());
     localStorage.setItem('g.cacheKeys', JSON.stringify(keys));
   } catch (err) { console.warn(err); }
 }
@@ -853,6 +854,64 @@ function cachedWeek(ws) {
     Object.entries(plain).forEach(([k, list]) => { map[k] = list.map(e => ({ ...e, s: new Date(e.s), e: new Date(e.e) })); });
     return map;
   } catch { return null; }
+}
+
+/* ---- 受け取った予定を週ごとに分けて手元に残す ---- */
+function storeRange(events, from, to) {
+  const byId = Object.fromEntries(G.calendars.map(c => [c.id, c]));
+  const map = {};
+  events.forEach(it => {
+    const c = byId[it.calendarId];
+    if (!c) return;
+    const allDay = !!it.allDay;
+    const s = allDay ? parseYmd(it.startDate) : new Date(it.start);
+    const e = allDay ? parseYmd(it.endDate) : new Date(it.end);
+    const key = `${it.calendarId}|${it.id}|${+s}`;
+    for (let d = startOfDay(s); d < e || +d === +startOfDay(s); d = addDays(d, 1)) {
+      if (d >= to) break;
+      if (d < from) continue;
+      const cont = !allDay && d > startOfDay(s);
+      (map[ymd(d)] = map[ymd(d)] || []).push({
+        src: 'google', title: String(it.title || '(タイトルなし)'), color: c.color, allDay,
+        startLabel: allDay ? '終日' : cont ? '〜' + hm(e) : hm(s),
+        sortKey: allDay || cont ? '' : pad(s.getHours()) + pad(s.getMinutes()),
+        timeText: allDay ? '終日' : `${dayHeader(s)} ${hm(s)} – ${hm(e)}`,
+        calendarName: c.name, location: String(it.location || ''),
+        writable: c.writable, calendarId: c.id, eventId: String(it.id), key, s, e, description: String(it.description || '').slice(0, 2000),
+      });
+    }
+  });
+  for (let w = weekStart(from); w < to; w = addDays(w, 7)) {
+    const part = {};
+    for (let i = 0; i < 7; i++) { const k = ymd(addDays(w, i)); part[k] = map[k] || []; }
+    cacheWeek(w, part);
+  }
+}
+
+/* ---- まとめ取り込み：1年前〜1年先を一度に読んで手元に残す ---- */
+let bulkRunning = false, lastWriteAt = 0;
+async function bulkSync(force) {
+  if (!G.url || !navigator.onLine || bulkRunning) return;
+  const last = +localStorage.getItem('g.bulkAt') || 0;
+  if (!force && Date.now() - last < 15 * 60 * 1000) return; // 15分以内に取り込み済みなら省略
+  bulkRunning = true;
+  const startedAt = Date.now();
+  try {
+    if (!G.calendars.length) await syncCalendarList();
+    const ids = G.calendars.filter(c => c.on).map(c => c.id);
+    const base = weekStart(new Date());
+    // 先の予定を先に（よく見るので）、そのあと過去1年分
+    for (const [a, b] of [[base, addDays(base, 7 * 53)], [addDays(base, -7 * 53), base]]) {
+      const data = await api('events', { from: a.getTime(), to: b.getTime(), calendarIds: ids });
+      if (lastWriteAt > startedAt || loadQueue().length) { localStorage.removeItem('g.bulkAt'); return; } // 途中で書き込みがあったら次回やり直す
+      storeRange(data.events || [], a, b);
+      const c = cachedWeek(weekStart(state.selected));
+      if (c) { state.google = c; render(); }
+    }
+    localStorage.setItem('g.bulkAt', String(Date.now()));
+  } catch (err) {
+    console.warn(err);
+  } finally { bulkRunning = false; }
 }
 
 function setLoading(on) { $('loading').textContent = on ? '予定を読み込み中…' : ''; }
@@ -873,34 +932,7 @@ async function loadGoogleWeek(ws, opts = {}) {
     const from = addDays(ws, -7), to = addDays(ws, 35);
     if (!cached) setLoading(true);
     const data = await api('events', { from: from.getTime(), to: to.getTime(), calendarIds: cals.map(c => c.id) });
-    const byId = Object.fromEntries(G.calendars.map(c => [c.id, c]));
-    const map = {};
-    (data.events || []).forEach(it => {
-      const c = byId[it.calendarId];
-      if (!c) return;
-      const allDay = !!it.allDay;
-      const s = allDay ? parseYmd(it.startDate) : new Date(it.start);
-      const e = allDay ? parseYmd(it.endDate) : new Date(it.end);
-      const key = `${it.calendarId}|${it.id}|${+s}`;
-      for (let d = startOfDay(s); d < e || +d === +startOfDay(s); d = addDays(d, 1)) {
-        if (d >= to) break;
-        if (d < from) continue;
-        const cont = !allDay && d > startOfDay(s);
-        (map[ymd(d)] = map[ymd(d)] || []).push({
-          src: 'google', title: String(it.title || '(タイトルなし)'), color: c.color, allDay,
-          startLabel: allDay ? '終日' : cont ? '〜' + hm(e) : hm(s),
-          sortKey: allDay || cont ? '' : pad(s.getHours()) + pad(s.getMinutes()),
-          timeText: allDay ? '終日' : `${dayHeader(s)} ${hm(s)} – ${hm(e)}`,
-          calendarName: c.name, location: String(it.location || ''), descText: String(it.description || '').replace(/<[^>]+>/g, ' ').slice(0, 500),
-          link: '', writable: c.writable, calendarId: c.id, eventId: String(it.id), key, s, e, description: String(it.description || ''),
-        });
-      }
-    });
-    for (let w = from; w < to; w = addDays(w, 7)) {
-      const part = {};
-      for (let i = 0; i < 7; i++) { const k = ymd(addDays(w, i)); part[k] = map[k] || []; }
-      cacheWeek(w, part);
-    }
+    storeRange(data.events || [], from, to);
     if (seq !== gLoadSeq) return; // その間に別の週へ移った
     state.google = cachedWeek(ws) || {};
     setLoading(false);
@@ -946,6 +978,7 @@ function saveCals() {
   Object.keys(localStorage).filter(k => k.startsWith('g.cache.')).forEach(k => localStorage.removeItem(k));
   state.google = {};
   loadGoogleWeek(weekStart(state.selected));
+  bulkSync(true);
 }
 $('btnGConnect').onclick = async () => {
   const u = $('gUrl').value.trim();
@@ -958,7 +991,8 @@ $('btnGConnect').onclick = async () => {
     localStorage.setItem('g.url', u);
     drawGoogleSettings();
     loadGoogleWeek(weekStart(state.selected));
-    toast('Googleカレンダーに接続しました');
+    bulkSync(true);
+    toast('Googleカレンダーに接続しました。1年前〜1年先の予定をまとめて取り込みます', 3500);
   } catch (err) {
     console.warn(err); G.url = prevUrl;
     toast('接続できませんでした。URLと、Apps Scriptの公開設定（全員）を確認してください', 4500);
@@ -979,6 +1013,7 @@ $('btnGDisconnect').onclick = () => {
   db = await openDB();
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
   refresh();
+  setTimeout(() => bulkSync(false), 3000); // 今週の表示を先に済ませてから
   if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js');
 })();
 </script>
