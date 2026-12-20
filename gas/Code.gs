@@ -13,7 +13,9 @@ function doPost(e) {
     const req = JSON.parse(e.postData.contents);
     result = handle_(req);
   } catch (err) {
-    result = { error: String(err && err.message || err) };
+    const msg = String(err && err.message || err);
+    // 送り直しても通らないもの（予定が消えている等）は permanent をつけて返す
+    result = { error: msg, permanent: /not found|unknown action/.test(msg) };
   }
   return ContentService.createTextOutput(JSON.stringify(result))
     .setMimeType(ContentService.MimeType.JSON);
@@ -106,8 +108,7 @@ function writableCalendar_(id) {
 }
 
 function ymdToDate_(s) {
-  const p = s.split('-').map(Number);
-  return new Date(p[0], p[1] - 1, p[2]);
+  return Utilities.parseDate(s, Session.getScriptTimeZone(), 'yyyy-MM-dd');
 }
 
 function createEvent_(req) {
@@ -125,10 +126,13 @@ function createEvent_(req) {
 // 繰り返し予定でも、その日の1回分だけを見つける
 function findEvent_(req) {
   const cal = writableCalendar_(req.calendarId);
+  const tz = Session.getScriptTimeZone();
   const t = Number(req.origStart);
-  const list = cal.getEvents(new Date(t - 60 * 1000), new Date(t + 24 * 3600 * 1000));
-  const ev = list.find(x => x.getId() === req.id &&
-    (x.isAllDayEvent() ? x.getAllDayStartDate().getTime() : x.getStartTime().getTime()) === t);
+  // 終日予定は日付（origDate）で、時間のある予定は開始時刻で照合する
+  const list = cal.getEvents(new Date(t - 36 * 3600 * 1000), new Date(t + 36 * 3600 * 1000));
+  const ev = list.find(x => x.getId() === req.id && (x.isAllDayEvent()
+    ? Utilities.formatDate(x.getAllDayStartDate(), tz, 'yyyy-MM-dd') === req.origDate
+    : x.getStartTime().getTime() === t));
   if (!ev) throw new Error('event not found');
   return ev;
 }

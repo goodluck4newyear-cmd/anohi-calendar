@@ -182,7 +182,7 @@
     <div class="note" id="photoCount"></div>
     <button class="btn" id="btnImport">写真を取り込む</button>
     <input type="file" id="fileInput" accept="image/*" multiple hidden>
-    <div class="note" style="margin-top:8px">写真アプリから何枚でも選べます。撮影日を読み取り、「◯年前のこの日」に自動で表示します。写真はこのiPhoneの中だけに保存されます。</div>
+    <div class="note" style="margin-top:8px">写真アプリから何枚でも選べます。撮影日を読み取り、「◯年前のこの日」に自動で表示します。写真はこのiPhoneの中だけに保存されます（ホーム画面のアプリから取り込んでください）。</div>
     <button class="btn sub" id="btnClearPhotos">取り込んだ写真をすべて消す</button>
 
     <h3>Googleカレンダー</h3>
@@ -705,7 +705,7 @@ async function api(action, payload = {}) {
   });
   if (!r.ok) throw new TypeError('http ' + r.status); // 一時的な不調として、あとで再送
   const data = await r.json();
-  if (data.error) { const e = new Error(data.error); e.server = true; throw e; }
+  if (data.error) { const e = new Error(data.error); e.server = true; e.permanent = !!data.permanent; throw e; }
   return data;
 }
 
@@ -751,7 +751,7 @@ async function saveToGoogle(title) {
   const calId = isEdit ? editing.calendarId : $('fCal').value;
   if (!isEdit) localStorage.setItem('g.lastCal', calId);
   p.calendarId = calId;
-  if (isEdit) { p.id = editing.eventId; p.origStart = +editing.s; }
+  if (isEdit) { p.id = editing.eventId; p.origStart = +editing.s; p.origDate = ymd(editing.s); }
   const cal = G.calendars.find(c => c.id === calId);
   enqueue({
     action: isEdit ? 'update' : 'create', payload: p, eventKey: isEdit ? editing.key : null,
@@ -765,7 +765,7 @@ async function saveToGoogle(title) {
 async function deleteFromGoogle(ev) {
   saveQueue(loadQueue().filter(x => x.eventKey !== ev.key || x.action === 'create'));
   enqueue({ action: 'delete', eventKey: ev.key, title: ev.title,
-    payload: { calendarId: ev.calendarId, id: ev.eventId, origStart: +ev.s, allDay: ev.allDay } });
+    payload: { calendarId: ev.calendarId, id: ev.eventId, origStart: +ev.s, origDate: ymd(ev.s), allDay: ev.allDay } });
   render();
   const r = await flushQueue();
   toast(r.sent ? '削除しました' : 'いまは送れないので、つながったら削除します', 3000);
@@ -802,8 +802,9 @@ function flushQueue() {
       try {
         await api(op.action, { ...op.payload, opId: op.qid });
       } catch (err) {
-        if (!err.server) { stopped = true; break; } // 通信エラー → あとで再送
-        console.warn(err); dropped++;               // 予定がもう無いなど、送っても通らないもの
+        // 通信エラーやGoogle側の一時的な不調 → 消さずに、あとで再送
+        if (!err.permanent) { console.warn(err); stopped = true; break; }
+        console.warn(err); dropped++; // 予定がもう無いなど、送っても通らないもの
       }
       q = loadQueue().filter(x => x.qid !== op.qid);
       saveQueue(q);
