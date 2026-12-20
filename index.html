@@ -331,7 +331,7 @@ function eventsOf(d) {
   const list = [...(state.local[key] || []).map(e => ({
     src: 'local', raw: e, title: e.title, color: e.color, allDay: e.allDay,
     startLabel: e.allDay ? '終日' : e.start, sortKey: e.allDay ? '' : pad(e.start.split(':')[0]) + e.start.split(':')[1],
-  })), ...(state.google[key] || [])];
+  })), ...(state.google[key] || []).filter(e => !pendingIds().has(e.eventId)), ...pendingOn(key)];
   return list.sort((a, b) => (a.sortKey < b.sortKey ? -1 : a.sortKey > b.sortKey ? 1 : 0));
 }
 
@@ -482,6 +482,7 @@ document.addEventListener('visibilitychange', () => {
 let editing = null, pickedColor = COLORS[0];
 function openEvent(e) {
   if (e.src === 'local') return openEditor(e.raw);
+  if (e.src === 'pending') { toast('送信待ちの予定です。つながると自動でGoogleに送られます', 3000); return; }
   if (e.src === 'google' && e.writable) return openEditor(e);
   $('gTitle').textContent = e.title + '（閲覧のみ）';
   const b = $('gBody');
@@ -561,12 +562,15 @@ $('fDelete').onclick = async () => {
   if (!editing) return;
   if (editing.src === 'google') {
     if (!confirm('Googleカレンダーからこの予定を削除しますか？')) return;
-    try {
-      await gwrite('DELETE', `calendars/${encodeURIComponent(editing.calendarId)}/events/${encodeURIComponent(editing.eventId)}`);
-    } catch (err) { console.warn(err); toast('削除できませんでした'); return; }
+    const ev = editing;
+    // 同じ予定の送信待ちの更新は不要になる
+    saveQueue(loadQueue().filter(x => x.eventId !== ev.eventId));
+    enqueue({ kind: 'delete', method: 'DELETE', eventId: ev.eventId, title: ev.title,
+      path: `calendars/${encodeURIComponent(ev.calendarId)}/events/${encodeURIComponent(ev.eventId)}` });
     $('evSheet').classList.remove('open');
-    toast('削除しました');
-    loadGoogleWeek(weekStart(state.selected));
+    render();
+    const r = await flushQueue(true);
+    toast(r.sent ? '削除しました' : 'オフラインのため、つながったら削除します', 3000);
     return;
   }
   await del('events', editing.id);
@@ -771,24 +775,108 @@ async function saveToGoogle(title) {
     body.start = { dateTime: localIso(date, st), timeZone: TZ };
     body.end = { dateTime: localIso(endDate, en), timeZone: TZ };
   }
-  const btn = $('fSave'); btn.disabled = true; btn.textContent = '保存中…';
-  try {
-    if (editing && editing.src === 'google') {
-      await gwrite('PATCH', `calendars/${encodeURIComponent(editing.calendarId)}/events/${encodeURIComponent(editing.eventId)}`, body);
-    } else {
-      const calId = $('fCal').value;
-      localStorage.setItem('g.lastCal', calId);
-      await gwrite('POST', `calendars/${encodeURIComponent(calId)}/events`, body);
-    }
-    $('evSheet').classList.remove('open');
-    toast('Googleカレンダーに保存しました');
-    if (date !== ymd(state.selected)) select(parseYmd(date)); else loadGoogleWeek(weekStart(state.selected));
-  } catch (err) {
-    console.warn(err);
-    toast('保存できませんでした。通信状況を確認してください', 3500);
-  } finally {
-    btn.disabled = false; btn.textContent = '保存';
+  const isEdit = editing && editing.src === 'google';
+  const calId = isEdit ? editing.calendarId : $('fCal').value;
+  if (!isEdit) localStorage.setItem('g.lastCal', calId);
+  const cal = G.calendars.find(c => c.id === calId);
+  enqueue({
+    kind: isEdit ? 'update' : 'create',
+    method: isEdit ? 'PATCH' : 'POST',
+    path: isEdit ? `calendars/${encodeURIComponent(calId)}/events/${encodeURIComponent(editing.eventId)}`
+                 : `calendars/${encodeURIComponent(calId)}/events`,
+    body, eventId: isEdit ? editing.eventId : null,
+    title, date, allDay, st: allDay ? '' : ($('fStart').value || '10:00'), color: cal ? cal.color : COLORS[0],
+  });
+  $('evSheet').classList.remove('open');
+  if (date !== ymd(state.selected)) select(parseYmd(date)); else render();
+  const btn = $('fSave'); btn.disabled = true;
+  const r = await flushQueue(true);
+  btn.disabled = false;
+  toast(r.sent ? 'Googleカレンダーに保存しました' : 'オフラインのため送信待ちにしました。つながると自動で送ります', 3000);
+}
+
+/* ---- 送信待ちの予定（オフライン対応） ---- */
+const loadQueue = () => { try { return JSON.parse(localStorage.getItem('g.queue') || '[]'); } catch { return []; } };
+const saveQueue = q => localStorage.setItem('g.queue', JSON.stringify(q));
+function enqueue(op) {
+  const q = loadQueue();
+  op.qid = String(Date.now()) + Math.random().toString(36).slice(2, 6);
+  // 同じ予定への古い更新は、新しいものに置き換える
+  const filtered = op.eventId ? q.filter(x => !(x.eventId === op.eventId && x.kind === 'update')) : q;
+  filtered.push(op);
+  saveQueue(filtered);
+  updateReconnect();
+}
+function pendingIds() { return new Set(loadQueue().filter(x => x.eventId).map(x => x.eventId)); }
+function pendingOn(key) {
+  return loadQueue().filter(x => x.kind !== 'delete' && x.date === key).map(x => ({
+    src: 'pending', title: '⏳ ' + x.title, color: x.color, allDay: x.allDay,
+    startLabel: x.allDay ? '終日' : x.st.replace(/^0/, ''), sortKey: x.allDay ? '' : x.st.replace(':', ''),
+  }));
+}
+let flushing = false;
+async function flushQueue(interactive) {
+  let q = loadQueue();
+  if (!q.length || flushing) return { sent: !q.length };
+  if (!navigator.onLine) { updateReconnect(); return { sent: false }; }
+  if (!G.token || Date.now() > G.expires - 60000) {
+    G.token = null;
+    if (!interactive) { updateReconnect(); return { sent: false }; }
+    await getToken(true);
+    if (!G.token) { updateReconnect(); return { sent: false }; }
   }
+  flushing = true;
+  let dropped = 0;
+  try {
+    while (q.length) {
+      const op = q[0];
+      try {
+        await gwrite(op.method, op.path, op.method === 'DELETE' ? undefined : op.body);
+      } catch (err) {
+        if (err.message === 'auth' || err instanceof TypeError) break; // ログイン切れ・通信エラー → あとで再送
+        dropped++; // 予定がもう無いなど、送っても通らないもの
+      }
+      q = loadQueue().filter(x => x.qid !== op.qid);
+      saveQueue(q);
+    }
+  } finally { flushing = false; }
+  if (dropped) toast(`${dropped}件の予定は送れませんでした（Google側で削除済みなど）`, 4000);
+  updateReconnect();
+  loadGoogleWeek(weekStart(state.selected), { noFlush: true });
+  return { sent: !q.length };
+}
+function updateReconnect() {
+  const n = loadQueue().length;
+  const needLogin = G.wanted && (!G.token || Date.now() > G.expires - 60000);
+  const b = $('reconnect');
+  if (n && navigator.onLine) { b.hidden = false; b.textContent = `未送信の予定を送る（${n}件）`; }
+  else if (needLogin && navigator.onLine) { b.hidden = false; b.textContent = 'Googleカレンダーを読み込む'; }
+  else b.hidden = true;
+}
+window.addEventListener('online', () => { updateReconnect(); flushQueue(false); });
+window.addEventListener('offline', updateReconnect);
+
+/* ---- 読み込んだ予定をiPhoneに残す（オフライン表示用） ---- */
+function cacheWeek(ws, map) {
+  try {
+    const key = 'g.cache.' + ymd(ws);
+    const plain = {};
+    Object.entries(map).forEach(([k, list]) => { plain[k] = list.map(e => ({ ...e, s: +e.s, e: +e.e })); });
+    localStorage.setItem(key, JSON.stringify(plain));
+    const keys = JSON.parse(localStorage.getItem('g.cacheKeys') || '[]').filter(k => k !== key);
+    keys.push(key);
+    while (keys.length > 20) localStorage.removeItem(keys.shift());
+    localStorage.setItem('g.cacheKeys', JSON.stringify(keys));
+  } catch (err) { console.warn(err); }
+}
+function cachedWeek(ws) {
+  try {
+    const plain = JSON.parse(localStorage.getItem('g.cache.' + ymd(ws)) || 'null');
+    if (!plain) return null;
+    const map = {};
+    Object.entries(plain).forEach(([k, list]) => { map[k] = list.map(e => ({ ...e, s: new Date(e.s), e: new Date(e.e) })); });
+    return map;
+  } catch { return null; }
 }
 async function syncCalendarList() {
   const data = await gfetch('users/me/calendarList?minAccessRole=reader');
@@ -805,12 +893,17 @@ async function syncCalendarList() {
   localStorage.setItem('g.calendars', JSON.stringify(G.calendars));
 }
 let gLoadSeq = 0;
-async function loadGoogleWeek(ws) {
+async function loadGoogleWeek(ws, opts = {}) {
   if (!G.wanted || !G.clientId) return;
   const seq = ++gLoadSeq;
+  // まずiPhoneに残しておいた予定を表示
+  const cached = cachedWeek(ws);
+  if (cached && seq === gLoadSeq) { state.google = cached; render(); }
   // iPhoneではボタンを押したとき以外ログイン画面を開けないので、トークンが切れたらボタンを出す
-  if (!G.token || Date.now() > G.expires - 60000) { G.token = null; $('reconnect').hidden = false; return; }
-  $('reconnect').hidden = true;
+  if (!G.token || Date.now() > G.expires - 60000) { G.token = null; updateReconnect(); return; }
+  if (!navigator.onLine) { updateReconnect(); return; }
+  if (!opts.noFlush && loadQueue().length && !flushing) { flushQueue(false); return; } // 送信後に読み直す
+  updateReconnect();
   try {
     if (!G.calendars.length) await syncCalendarList();
     const tMin = ws.toISOString(), tMax = addDays(ws, 7).toISOString();
@@ -843,9 +936,10 @@ async function loadGoogleWeek(ws) {
     }));
     if (seq !== gLoadSeq) return;
     state.google = map;
+    cacheWeek(ws, map);
     render();
   } catch (err) {
-    if (err.message === 'auth') $('reconnect').hidden = false;
+    if (err.message === 'auth') updateReconnect();
     else console.warn(err);
   }
 }
@@ -896,7 +990,7 @@ $('btnGDisconnect').onclick = () => {
 
 $('reconnect').onclick = async () => {
   const t = await getToken(true);
-  if (t) { $('reconnect').hidden = true; loadGoogleWeek(weekStart(state.selected)); }
+  if (t) { updateReconnect(); if (loadQueue().length) flushQueue(false); else loadGoogleWeek(weekStart(state.selected)); }
   else toast('Googleに接続できませんでした');
 };
 
