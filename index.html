@@ -707,7 +707,12 @@ async function api(action, payload = {}) {
   });
   if (!r.ok) throw new TypeError('http ' + r.status); // 一時的な不調として、あとで再送
   const data = await r.json();
-  if (data.error) { const e = new Error(data.error); e.server = true; e.permanent = !!data.permanent; throw e; }
+  if (data.error) {
+    const e = new Error(data.error); e.server = true;
+    // Google側の一時的な不調だけ再送し、それ以外のエラーは送信待ちに残し続けない（詰まり防止）
+    e.permanent = !!data.permanent || !/too many|timed? ?out|lock|unavailable|try again|temporar|rate|backend|サービス/i.test(data.error);
+    throw e;
+  }
   return data;
 }
 
