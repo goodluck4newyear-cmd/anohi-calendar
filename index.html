@@ -100,6 +100,7 @@
   .cal-item { display: flex; align-items: center; gap: 8px; padding: 6px 0; font-size: 15px; }
   #reconnect { position: absolute; right: 12px; bottom: 12px; z-index: 2; border: 0; border-radius: 99px; padding: 8px 14px;
     background: rgba(255,255,255,.92); color: #1c1c1e; font-size: 14px; font-weight: 600; font-family: inherit; }
+  #loading { position: absolute; right: 12px; top: calc(env(safe-area-inset-top) + 12px); font-size: 12px; opacity: .85; pointer-events: none; }
   #toast { position: fixed; left: 50%; bottom: 90px; transform: translateX(-50%); background: rgba(0,0,0,.8); color: #fff;
     padding: 8px 14px; border-radius: 16px; font-size: 14px; display: none; z-index: 20; width: max-content; max-width: 90vw; text-align: center; }
 </style>
@@ -117,6 +118,7 @@
       <div id="caption" hidden></div>
     </div>
     <div id="dots"></div>
+    <div id="loading"></div>
     <button id="reconnect" hidden>Googleカレンダーを読み込む</button>
   </div>
   <div id="grid"></div>
@@ -853,6 +855,7 @@ function cachedWeek(ws) {
   } catch { return null; }
 }
 
+function setLoading(on) { $('loading').textContent = on ? '予定を読み込み中…' : ''; }
 /* ---- 1週間分の予定を読む ---- */
 let gLoadSeq = 0;
 async function loadGoogleWeek(ws, opts = {}) {
@@ -866,8 +869,10 @@ async function loadGoogleWeek(ws, opts = {}) {
   try {
     if (!G.calendars.length) await syncCalendarList();
     const cals = G.calendars.filter(c => c.on);
-    const data = await api('events', { from: ws.getTime(), to: addDays(ws, 7).getTime(), calendarIds: cals.map(c => c.id) });
-    if (seq !== gLoadSeq) return;
+    // 1回の読み込みで前1週〜先5週をまとめて取り、週ごとに手元に残す（めくったとき即表示）
+    const from = addDays(ws, -7), to = addDays(ws, 35);
+    if (!cached) setLoading(true);
+    const data = await api('events', { from: from.getTime(), to: to.getTime(), calendarIds: cals.map(c => c.id) });
     const byId = Object.fromEntries(G.calendars.map(c => [c.id, c]));
     const map = {};
     (data.events || []).forEach(it => {
@@ -878,8 +883,8 @@ async function loadGoogleWeek(ws, opts = {}) {
       const e = allDay ? parseYmd(it.endDate) : new Date(it.end);
       const key = `${it.calendarId}|${it.id}|${+s}`;
       for (let d = startOfDay(s); d < e || +d === +startOfDay(s); d = addDays(d, 1)) {
-        if (d >= addDays(ws, 7)) break;
-        if (d < ws) continue;
+        if (d >= to) break;
+        if (d < from) continue;
         const cont = !allDay && d > startOfDay(s);
         (map[ymd(d)] = map[ymd(d)] || []).push({
           src: 'google', title: String(it.title || '(タイトルなし)'), color: c.color, allDay,
@@ -891,10 +896,17 @@ async function loadGoogleWeek(ws, opts = {}) {
         });
       }
     });
-    state.google = map;
-    cacheWeek(ws, map);
+    for (let w = from; w < to; w = addDays(w, 7)) {
+      const part = {};
+      for (let i = 0; i < 7; i++) { const k = ymd(addDays(w, i)); part[k] = map[k] || []; }
+      cacheWeek(w, part);
+    }
+    if (seq !== gLoadSeq) return; // その間に別の週へ移った
+    state.google = cachedWeek(ws) || {};
+    setLoading(false);
     render();
   } catch (err) {
+    setLoading(false);
     console.warn(err);
     if (err.server) toast('Googleカレンダーを読めませんでした: ' + err.message, 4000);
   }
